@@ -73,7 +73,10 @@ sub parseZXTuneUrl {
     }
 
     my %params = ( _action => $action );
-    for my $pair (split(/[&;,~]/, $query)) {
+    # Only split on delimiters immediately followed by a known parameter key=
+    # so unescaped commas/ampersands inside file paths or titles are preserved.
+    my $knownKeys = qr/(?:album|artist|duration|ext|file|icon|id|res_album|res_id|resolve|source|subpath|title|type|url)/;
+    for my $pair (split(/[&;,~](?=${knownKeys}=)/, $query)) {
         my ($k, $v) = split(/=/, $pair, 2);
         next unless defined $k && length $k;
         $params{uri_unescape($k)} = defined $v ? uri_unescape($v) : '';
