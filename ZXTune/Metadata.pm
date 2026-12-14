@@ -142,7 +142,8 @@ sub init {
 
     $zxtuneBin = File::Spec->catfile($pluginDir, 'Bin', 'x86_64-linux', 'zxtune123');
     if (!-f $zxtuneBin) {
-        $zxtuneBin = Slim::Utils::Misc::findbin('zxtune123');
+        my $altBin = File::Spec->catfile($pluginDir, 'Bin', 'zxtune123');
+        $zxtuneBin = (-f $altBin) ? $altBin : Slim::Utils::Misc::findbin('zxtune123');
     }
 
     # Register format tag reader for local library scanning
@@ -574,8 +575,8 @@ sub indexFile {
         push @cmd, ('--config', $confFile);
     }
     push @cmd, (
-        '--core-options', 'zip.max_depacked_size_mb=512',
-        '--providers-options', 'file.overwrite=1,file.sanitize_names=0',
+        '--core-options', 'plugins.zip.max_depacked_size_mb=512',
+        '--providers-options', 'file.overwrite=1',
         '--index', "filename=$idxFile,csv=$csvTpl",
         $filePath
     );
@@ -684,7 +685,7 @@ sub probeDuration {
     my @cmd = (
         $zxtuneBin,
         '--quiet',
-        '--core-options', 'zip.max_depacked_size_mb=512',
+        '--core-options', 'plugins.zip.max_depacked_size_mb=512',
         '--null',
         $spec
     );
