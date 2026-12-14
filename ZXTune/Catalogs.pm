@@ -1002,10 +1002,24 @@ sub resolveTrackDownload {
         my $u = "https://ocremix.org/remix/$remixId";
         fetchUrl($u, sub {
             my ($html, $err) = @_;
-            if ($html && $html =~ /href=["'](https?:\/\/ocrmirror\.org\/files\/[^"']+)["']/i) {
-                my $dl = $1;
-                my $ext = ($dl =~ /\.([a-zA-Z0-9]+)$/) ? lc($1) : 'mp3';
-                return $cb->($dl, { ext => $ext });
+            if ($html) {
+                my (%seen, @mirrors);
+                while ($html =~ /href=["'](https?:\/\/[^"']+\/files\/music\/remixes\/[^"']+\.(?:mp3|flac|ogg|wav))["']/gi) {
+                    push @mirrors, $1 unless $seen{$1}++;
+                }
+                if (!@mirrors) {
+                    while ($html =~ /href=["'](https?:\/\/[^"']+\/files\/[^"']+\.(?:mp3|flac|ogg|wav))["']/gi) {
+                        push @mirrors, $1 unless $seen{$1}++;
+                    }
+                }
+                if (@mirrors) {
+                    my @ordered = (
+                        (grep { $_ !~ /ocrmirror\.org/i } @mirrors),
+                        (grep { $_ =~ /ocrmirror\.org/i } @mirrors),
+                    );
+                    my $ext = ($ordered[0] =~ /\.([a-zA-Z0-9]+)$/) ? lc($1) : 'mp3';
+                    return $cb->(join('|', @ordered), { ext => $ext });
+                }
             }
             $cb->(undef);
         });
@@ -1987,8 +2001,8 @@ sub menuHttpDirBrowse {
             my $fname = $f->{name};
             my $ext   = ($fname =~ /\.([a-zA-Z0-9]+)$/) ? lc($1) : 'dat';
 
-            # Skip non-audio readme/text/image files in raw HTTP directories
-            next if $ext =~ /^(txt|diz|nfo|doc|pdf|htm|html|jpg|jpeg|png|gif|bmp|md5|sfv|css|js)$/i;
+            # Skip non-audio readme/text/image/disk-image files in raw HTTP directories
+            next if $ext =~ /^(txt|diz|nfo|doc|pdf|htm|html|jpg|jpeg|png|gif|bmp|md5|sfv|css|js|d64|d71|d81|dfi|prg|crt|t64|stil|m3u|m3u8|pls|cue|log|readme|cfg|xml|json|sha1|sha256|asc|sig|exe|dll|bat|sh|url|lnk|ico|svg|webp|torrent)$/i;
 
             # Format JoshW-style filenames cleanly if applicable
             my $cleanTitle = $fname;
@@ -2213,19 +2227,20 @@ sub menuAMPGroups {
     my ($client, $cb, $args) = @_;
     fetchUrl('https://amp.dascene.net/newresult.php?request=groups', sub {
         my ($html, $err) = @_;
+        if (!$html) {
+            return $cb->({ items => [ { name => 'Amiga Music Preservation (amp.dascene.net) is currently unreachable', type => 'text' } ] });
+        }
         my @items;
-        if ($html) {
-            while ($html =~ /<a\s+href=["']newresult\.php\?request=groupid(?:&amp;|&)search=(\d+)["'][^>]*>(.*?)<\/a>/gis) {
-                my $id   = int($1);
-                my $name = stripTags($2);
-                next unless length $name;
-                push @items, {
-                    name        => $name,
-                    type        => 'link',
-                    url         => \&menuAMPAuthorsQuery,
-                    passthrough => [ { req => 'groupid', search => $id, pos => 0 } ],
-                };
-            }
+        while ($html =~ /<a\s+href=["']newresult\.php\?request=groupid(?:&amp;|&)search=(\d+)["'][^>]*>(.*?)<\/a>/gis) {
+            my $id   = int($1);
+            my $name = stripTags($2);
+            next unless length $name;
+            push @items, {
+                name        => $name,
+                type        => 'link',
+                url         => \&menuAMPAuthorsQuery,
+                passthrough => [ { req => 'groupid', search => $id, pos => 0 } ],
+            };
         }
         $cb->({ items => \@items });
     });
@@ -2240,9 +2255,11 @@ sub menuAMPAuthorsQuery {
 
     fetchUrl($u, sub {
         my ($html, $err) = @_;
+        if (!$html) {
+            return $cb->({ items => [ { name => 'Amiga Music Preservation (amp.dascene.net) is currently unreachable', type => 'text' } ] });
+        }
         my @items;
-        if ($html) {
-            my %seen;
+        my %seen;
             while ($html =~ /<a\s+href=["']detail\.php\?view=(\d+)["'][^>]*>(.*?)<\/a>(.{0,400})/gis) {
                 my $id     = int($1);
                 my $handle = stripTags($2);
@@ -2268,7 +2285,6 @@ sub menuAMPAuthorsQuery {
                     url         => \&menuAMPAuthorsQuery,
                     passthrough => [ { req => $req, search => $search, pos => $nextPos } ],
                 };
-            }
         }
         $cb->({ items => \@items });
     });
@@ -2302,6 +2318,9 @@ sub menuAMPSearch {
     my $u = "https://amp.dascene.net/newresult.php?request=module&search=" . uri_escape($q);
     fetchUrl($u, sub {
         my ($html, $err) = @_;
+        if (!$html) {
+            return $cb->({ items => [ { name => 'Amiga Music Preservation (amp.dascene.net) is currently unreachable', type => 'text' } ] });
+        }
         my @items = _parseAMPTracks($html, 'AMP');
         $cb->({ items => \@items });
     });
@@ -2417,14 +2436,16 @@ sub _parseAminetSearchRows {
     my ($html) = @_;
     return () unless $html;
     my @items;
-    while ($html =~ /<tr\s+class=["'](?:lightrow|darkrow)["'][^>]*>(.*?)<\/tr>/gis) {
+    while ($html =~ /<tr\s+class=["'](?:lightrow|darkrow)\b[^"']*["'][^>]*>(.*?)<\/tr>/gis) {
         my $row = $1;
         if ($row =~ /href=["'](\/mods\/([^"']+))["']/i) {
             my $rel  = $1;
             my $sub  = $2;
             my @tds  = ($row =~ /<td[^>]*>(.*?)<\/td>/gis);
             my $size = @tds >= 5 ? stripTags($tds[4]) : '';
-            my $desc = @tds >= 8 ? stripTags($tds[7]) : '';
+            my $desc = @tds >= 6 ? stripTags($tds[-1]) : '';
+            $desc =~ s/\s*-\s*\(readme\)\s*$//i;
+            $desc =~ s/^\s+|\s+$//g;
             my $ext  = ($sub =~ /\.([a-zA-Z0-9]+)$/) ? lc($1) : 'lha';
             push @items, makeTrackItem({
                 title  => length($desc) ? "$sub - $desc" : $sub,
