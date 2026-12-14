@@ -1,0 +1,494 @@
+#!/usr/bin/env perl
+#
+# zxtune-play - LMS / Daphile streaming wrapper for zxtune123
+# Renders chiptunes, tracker modules, and videogame music to stdout (WAV/PCM/FLAC/MP3)
+# with support for container subpaths (?subpath), remote URLs, and sample-accurate seeking.
+#
+
+use strict;
+use warnings;
+use FindBin;
+use File::Spec;
+use File::Temp qw(tempdir);
+use Digest::SHA qw(sha1_hex);
+use URI::Escape qw(uri_unescape);
+
+binmode(STDOUT);
+
+# Ensure LMS / Daphile helper binary directories are in PATH
+$ENV{PATH} = "/opt/mediaserver/Bin/x86_64-linux:/usr/local/bin:/usr/bin:/bin:" . ($ENV{PATH} || '');
+
+sub _log_diag {
+    my ($msg, $isFatal) = @_;
+    my $logFile = '/tmp/zxtune_play.log';
+    if (-s $logFile && (-s $logFile) > 262144) {
+        truncate($logFile, 0);
+    }
+    if (open(my $lfh, '>>', $logFile)) {
+        my ($s, $m, $h) = (localtime())[0, 1, 2];
+        printf $lfh "[%02d:%02d:%02d pid=%d] %s\n", $h, $m, $s, $$, $msg;
+        close($lfh);
+    }
+    warn "zxtune-play: $msg\n" if $isFatal;
+}
+
+sub run_quiet {
+    my ($errFile, @cmd) = @_;
+    my $pid = fork();
+    if (!defined $pid) {
+        return -1;
+    }
+    if ($pid == 0) {
+        open(STDOUT, '>', '/dev/null');
+        if (defined $errFile && length $errFile) {
+            open(STDERR, '>', $errFile);
+        } else {
+            open(STDERR, '>', '/dev/null');
+        }
+        exec(@cmd);
+        exit 127;
+    }
+    waitpid($pid, 0);
+    return $?;
+}
+
+sub find_in_path {
+    my ($name) = @_;
+    for my $dir (split(/:/, $ENV{PATH} || '')) {
+        next unless length $dir;
+        my $cand = File::Spec->catfile($dir, $name);
+        return $cand if -f $cand && -x $cand;
+    }
+    return '';
+}
+
+my $format   = 'wav';
+my $bitrate  = 192;
+my $startSec = 0;
+my $input    = '';
+
+while (@ARGV) {
+    my $arg = shift @ARGV;
+    if ($arg eq '--format' && @ARGV) {
+        $format = lc(shift @ARGV);
+    } elsif ($arg =~ /^--format=(.+)$/) {
+        $format = lc($1);
+    } elsif ($arg eq '--bitrate' && @ARGV) {
+        $bitrate = int(shift @ARGV);
+    } elsif ($arg =~ /^--bitrate=(\d+)/) {
+        $bitrate = int($1);
+    } elsif ($arg eq '--start' && @ARGV) {
+        $startSec = shift(@ARGV) + 0;
+    } elsif ($arg =~ /^--start=([0-9.]+)/) {
+        $startSec = $1 + 0;
+    } elsif ($arg eq '-' || $arg =~ /^-/) {
+        # Ignore '-' (stdin placeholder) or unknown flags without clobbering $input
+    } elsif (!length($input)) {
+        $input = $arg;
+    }
+}
+
+$input =~ s/^["']+|["']+$//g;
+
+# Locate zxtune123 binary
+my $binDir = $FindBin::RealBin || $FindBin::Bin;
+my $zxtune = '';
+for my $cand (
+    File::Spec->catfile($binDir, 'zxtune123'),
+    File::Spec->catfile($binDir, 'x86_64-linux', 'zxtune123'),
+    File::Spec->catfile($binDir, '..', 'x86_64-linux', 'zxtune123'),
+    find_in_path('zxtune123'),
+) {
+    if ($cand && -f $cand) {
+        chmod 0755, $cand unless -x $cand;
+        if (-x $cand) {
+            $zxtune = $cand;
+            last;
+        }
+    }
+}
+
+# Create per-process RAM temp directory in /dev/shm or /tmp
+my $tmpBase = (-d '/dev/shm' && -w '/dev/shm') ? '/dev/shm' : '/tmp';
+my $workDir = tempdir("zxtune_lms_XXXXXX", DIR => $tmpBase, CLEANUP => 1);
+
+$SIG{INT}  = sub { File::Temp::cleanup(); exit 0; };
+$SIG{TERM} = sub { File::Temp::cleanup(); exit 0; };
+$SIG{PIPE} = sub { File::Temp::cleanup(); exit 0; };
+
+# Parse input (can be local path, file:// URL, or zxtune:// URL)
+my $filePath  = '';
+my $subPath   = '';
+my $remoteUrl = '';
+
+if ($input =~ /^zxtune:\/\/(.*)$/i) {
+    my $rest = $1;
+    my ($action, $query) = ('', '');
+    if ($rest =~ /^([^?\/]*)\?(.*)$/) {
+        $action = lc($1 || '');
+        $query  = $2 // '';
+    } elsif ($rest =~ /^([^\/]+)\/(.*)$/) {
+        $action = lc($1 || '');
+        $query  = $2 // '';
+    } else {
+        $action = lc($rest);
+    }
+    if ($action eq 'radio') {
+        if ($query =~ /^([^\/,=]+)\/(.*)$/) {
+            $query = $2;
+        } elsif ($query =~ /^([^\/,=]+)$/) {
+            $query = '';
+        }
+    }
+    my %params;
+    if (defined $query && length $query) {
+        # Only split on delimiters immediately followed by a known parameter key=
+        # so unescaped commas/ampersands inside file paths or titles are preserved.
+        my $knownKeys = qr/(?:album|artist|duration|ext|file|icon|id|res_album|res_id|resolve|source|subpath|title|type|url)/;
+        for my $pair (split(/[&;,~](?=${knownKeys}=)/, $query)) {
+            my ($k, $v) = split(/=/, $pair, 2);
+            next unless defined $k && length $k;
+            $params{uri_unescape($k)} = defined $v ? uri_unescape($v) : '';
+        }
+    }
+    $filePath  = $params{file}    || '';
+    $subPath   = $params{subpath} // '';
+    $remoteUrl = $params{url}     || '';
+} elsif ($input =~ /^file:\/\/(.*)$/i) {
+    my $rest = $1;
+    if ($rest =~ /^(.*?)\?(.*)$/) {
+        $filePath = uri_unescape($1);
+        $subPath  = uri_unescape($2);
+    } else {
+        $filePath = uri_unescape($rest);
+    }
+} elsif (length($input)) {
+    if (!-e $input && $input =~ /^(.*?)\?(.+)$/ && -e $1) {
+        $filePath = $1;
+        $subPath  = $2;
+    } else {
+        $filePath = $input;
+    }
+}
+
+# Clean up any accidental header placeholder
+$subPath = '' if $subPath =~ /^\[Subpath\]$/i;
+
+# When Slim::Player::Song::open passes the original zxtune://track/... or zxtune://radio/... URL
+# or an empty path (because isRemote == 0 and pathFromFileURL($url) is empty/unresolved),
+# look up the resolved cache/local file written by ProtocolHandler.
+if ((!$filePath || !-e $filePath) && (!length($input) || $input eq '-' || $input =~ /^zxtune:\/\//i)) {
+    my @stateFiles;
+    if (length($input) && $input ne '-') {
+        push @stateFiles, '/tmp/zxtune_track_' . sha1_hex($input) . '.conf';
+    }
+    push @stateFiles, '/tmp/zxtune_last_track.conf';
+
+    for my $sf (@stateFiles) {
+        next unless -s $sf;
+        if (open(my $sfh, '<', $sf)) {
+            my %st;
+            while (my $line = <$sfh>) {
+                $line =~ s/[\r\n]+$//;
+                if ($line =~ /^([^=]+)=(.*)$/) {
+                    $st{$1} = $2;
+                }
+            }
+            close($sfh);
+            if ($st{file} && -e $st{file}) {
+                $filePath = $st{file};
+                $subPath  = $st{subpath} if !length($subPath) && defined $st{subpath};
+                $subPath  = '' if $subPath =~ /^\[Subpath\]$/i;
+                last;
+            }
+        }
+    }
+}
+
+# If file is not local yet and we have a remote URL, download it to $workDir
+if ((!$filePath || !-e $filePath) && $remoteUrl) {
+    my $ext = 'dat';
+    if ($remoteUrl =~ /\.([a-zA-Z0-9]{2,8})(?:$|\?|\|)/) {
+        $ext = lc($1);
+    }
+    my $dlFile = File::Spec->catfile($workDir, "download.$ext");
+    my @urls = split(/\|/, $remoteUrl);
+    for my $u (@urls) {
+        next unless $u =~ /^https?:\/\//i;
+        my $rc = run_quiet(undef, 'curl', '-f', '-s', '-L', '-k', '--max-time', '45', '-A', 'ZXTune/5112 LMS/1.0', '-o', $dlFile, $u);
+        if ($rc != 0 || !-s $dlFile) {
+            run_quiet(undef, 'wget', '-q', '--no-check-certificate', '-T', '45', '-U', 'ZXTune/5112 LMS/1.0', '-O', $dlFile, $u);
+        }
+        if (-s $dlFile) {
+            if (open(my $chkFh, '<', $dlFile)) {
+                binmode($chkFh);
+                my $head = '';
+                read($chkFh, $head, 256);
+                close($chkFh);
+                if ($head =~ /^\s*<(?:!DOCTYPE\s+html|html|head|body)\b/i) {
+                    unlink($dlFile);
+                    next;
+                }
+            }
+            last;
+        }
+    }
+    $filePath = $dlFile if -s $dlFile;
+}
+
+if (!$filePath || !-e $filePath) {
+    _log_diag("Missing input file (input='$input', filePath='$filePath')", 1);
+    exit 1;
+}
+
+my $isStandardAudio = ($filePath =~ /\.(mp3|flac|ogg|wav|m4a)$/i && $subPath eq '') ? 1 : 0;
+
+# If no subpath is given and file is a multi-track container/archive, resolve first playable subpath
+if (!$isStandardAudio && $subPath eq '' && $zxtune && $filePath =~ /\.(zip|7z|rar|lha|lzh|rsn|trd|scl|fdi|dsk|hrip|ay|sid|psid|rsid|nsf|nsfe|gbs|sap|kss|hes|gz)$/i) {
+    my $idxFile = File::Spec->catfile($workDir, 'idx.txt');
+    run_quiet(
+        undef,
+        $zxtune,
+        '--silent',
+        '--core-options', 'plugins.zip.max_depacked_size_mb=512',
+        '--providers-options', 'file.overwrite=1',
+        '--index', "filename=$idxFile,csv=[Subpath]",
+        $filePath
+    );
+    if (-s $idxFile && open(my $fh, '<', $idxFile)) {
+        while (my $line = <$fh>) {
+            $line =~ s/[\r\n]+$//;
+            next if !length($line) || $line =~ /^\[Subpath\]/i;
+            next if $line =~ /\.(?:psf\d*lib|usflib|gsflib|2sflib|3sflib|ssflib|dsflib|ncflib|snsflib|txt|nfo|diz|jpg|png|m3u)$/i;
+            $subPath = $line;
+            last;
+        }
+        close($fh);
+    }
+}
+
+# If seeking is requested ($startSec > 0) or wav/pcm is requested, render to WAV first
+my $renderWavFirst = ($startSec > 0 || $format eq 'wav' || $format eq 'pcm') ? 1 : 0;
+my $outExt         = $renderWavFirst ? 'wav' : ($format eq 'mp3' ? 'mp3' : 'flac');
+my $outFile        = File::Spec->catfile($workDir, "out.$outExt");
+
+# Fast path for standard audio files (e.g., Khinsider/OCReMix MP3/FLAC) - skip zxtune123 completely
+if ($isStandardAudio) {
+    if ($startSec <= 0 && $format ne 'pcm' && $filePath =~ /\.\Q$outExt\E$/i) {
+        $outFile = $filePath;
+    } else {
+        for my $tool ('sox', 'ffmpeg') {
+            if ($tool eq 'sox') {
+                my @sox = ('sox', '-q', $filePath);
+                push @sox, ('-b', '16', '-e', 'signed-integer') if $outExt eq 'wav';
+                push @sox, $outFile;
+                push @sox, ('trim', $startSec) if $startSec > 0;
+                run_quiet(undef, @sox) == 0 and -s $outFile and last;
+            } else {
+                my @ff = ('ffmpeg', '-v', 'quiet', '-y');
+                push @ff, ('-ss', $startSec) if $startSec > 0;
+                push @ff, ('-i', $filePath);
+                push @ff, ('-acodec', 'pcm_s16le') if $outExt eq 'wav';
+                push @ff, $outFile;
+                run_quiet(undef, @ff) == 0 and -s $outFile and last;
+            }
+        }
+        if (!-s $outFile && $filePath =~ /\.mp3$/i) {
+            my $tmpWav = File::Spec->catfile($workDir, 'decoded.wav');
+            for my $dec (
+                [ 'lame', '--decode', '--silent', $filePath, $tmpWav ],
+                [ 'mpg123', '-q', '-w', $tmpWav, $filePath ],
+                [ 'madplay', '-Q', '-o', "wave:$tmpWav", $filePath ]
+            ) {
+                run_quiet(undef, @$dec) == 0 and -s $tmpWav and last;
+            }
+            if (-s $tmpWav) {
+                if ($outExt eq 'wav') {
+                    $outFile = $tmpWav;
+                } elsif ($outExt eq 'flac') {
+                    run_quiet(undef, 'flac', '--silent', '--compression-level-3', '-f', '-o', $outFile, $tmpWav);
+                }
+            }
+        } elsif (!-s $outFile && $filePath =~ /\.flac$/i && $outExt eq 'wav') {
+            run_quiet(undef, 'flac', '-d', '--silent', '-f', '-o', $outFile, $filePath);
+        }
+        $startSec = 0 if -s $outFile && !$renderWavFirst;
+    }
+} else {
+    if (!$zxtune || !-x $zxtune) {
+        _log_diag("zxtune123 binary not found or not executable (binDir=$binDir)", 1);
+        exit 1;
+    }
+
+    my $targetSpec = length($subPath) ? "$filePath?$subPath" : $filePath;
+    my $confFile   = '/tmp/zxtune_lms.conf';
+    my $errFile    = File::Spec->catfile($workDir, 'zxtune.err');
+
+    my @baseCmd = ($zxtune, '--silent');
+    if (-r $confFile) {
+        push @baseCmd, ('--config', $confFile);
+    }
+    push @baseCmd, (
+        '--core-options', 'plugins.zip.max_depacked_size_mb=512',
+        '--providers-options', 'file.overwrite=1'
+    );
+
+    my @cmd = @baseCmd;
+    if ($renderWavFirst) {
+        push @cmd, ('--wav', "filename=$outFile");
+    } elsif ($format eq 'mp3') {
+        my $br = ($bitrate && $bitrate >= 32 && $bitrate <= 320) ? $bitrate : 192;
+        push @cmd, ('--mp3', "filename=$outFile,bitrate=$br,mode=cbr");
+    } else {
+        push @cmd, ('--flac', "filename=$outFile,compression=5");
+    }
+    push @cmd, $targetSpec;
+
+    my $rc = run_quiet($errFile, @cmd);
+
+    # Fallback: if direct --flac failed, render to WAV and encode via flac
+    if (!-s $outFile && !$renderWavFirst && $format eq 'flac') {
+        my $wavFallback = File::Spec->catfile($workDir, 'fallback.wav');
+        my @wavCmd = (@baseCmd, '--wav', "filename=$wavFallback", $targetSpec);
+        run_quiet($errFile, @wavCmd);
+        if (-s $wavFallback) {
+            run_quiet($errFile, 'flac', '--silent', '--compression-level-3', '-f', '-o', $outFile, $wavFallback);
+        }
+    }
+
+    if (!-s $outFile) {
+        my $errTxt = '';
+        if (-s $errFile && open(my $efh, '<', $errFile)) {
+            local $/;
+            $errTxt = <$efh>;
+            close($efh);
+            $errTxt =~ s/[\r\n]+/ | /g;
+        }
+        _log_diag("zxtune123 failed (rc=$rc, format=$format, spec='$targetSpec'): $errTxt", 1);
+        exit 1;
+    }
+}
+
+if (!-s $outFile) {
+    _log_diag("No output produced (format=$format, filePath='$filePath')", 1);
+    exit 1;
+}
+
+# Stream output to STDOUT (with WAV chunk parsing for --start > 0 or --format pcm)
+if ($renderWavFirst && ($startSec > 0 || $format eq 'pcm')) {
+    if ($format eq 'flac') {
+        open(my $flacOut, '|-', 'flac', '--silent', '--compression-level-3', '-') or exit 1;
+        binmode($flacOut);
+        stream_wav_sliced($outFile, $startSec, 0, $flacOut);
+        close($flacOut);
+        exit 0;
+    } elsif ($format eq 'mp3') {
+        my $br = ($bitrate && $bitrate >= 32 && $bitrate <= 320) ? $bitrate : 192;
+        open(my $lameOut, '|-', 'lame', '--silent', '-b', $br, '-', '-') or exit 1;
+        binmode($lameOut);
+        stream_wav_sliced($outFile, $startSec, 0, $lameOut);
+        close($lameOut);
+        exit 0;
+    } else {
+        my $rawPcm = ($format eq 'pcm') ? 1 : 0;
+        stream_wav_sliced($outFile, $startSec, $rawPcm, \*STDOUT);
+        exit 0;
+    }
+}
+
+open(my $inFh, '<', $outFile) or exit 1;
+binmode($inFh);
+my $buf;
+while (read($inFh, $buf, 65536)) {
+    print STDOUT $buf or last;
+}
+close($inFh);
+exit 0;
+
+sub parse_wav_chunks {
+    my ($fh) = @_;
+    seek($fh, 0, 0);
+    my $riffHdr = '';
+    read($fh, $riffHdr, 12) == 12 or return undef;
+    my ($riff, $fileSize, $wave) = unpack('a4Va4', $riffHdr);
+    return undef unless $riff eq 'RIFF' && $wave eq 'WAVE';
+
+    my ($audioFmt, $numChan, $sampleRate, $byteRate, $blockAlign, $bitsPerSample) = (1, 2, 48000, 192000, 4, 16);
+    my $fmtChunkData = '';
+    my $dataOffset   = 0;
+    my $dataSize     = 0;
+
+    while (!eof($fh)) {
+        my $chHdr = '';
+        last unless read($fh, $chHdr, 8) == 8;
+        my ($cid, $csize) = unpack('a4V', $chHdr);
+        if ($cid eq 'fmt ') {
+            read($fh, $fmtChunkData, $csize);
+            ($audioFmt, $numChan, $sampleRate, $byteRate, $blockAlign, $bitsPerSample) = unpack('vvVVvv', $fmtChunkData);
+            if ($csize & 1) {
+                seek($fh, 1, 1);
+            }
+        } elsif ($cid eq 'data') {
+            $dataOffset = tell($fh);
+            $dataSize   = $csize;
+            last;
+        } else {
+            my $skip = $csize + ($csize & 1);
+            seek($fh, $skip, 1);
+        }
+    }
+
+    return undef unless $dataOffset > 0 && $dataSize > 0 && $byteRate > 0 && $blockAlign > 0;
+    return {
+        fmtChunkData  => substr($fmtChunkData, 0, 16),
+        byteRate      => $byteRate,
+        blockAlign    => $blockAlign,
+        dataOffset    => $dataOffset,
+        dataSize      => $dataSize,
+    };
+}
+
+sub stream_wav_sliced {
+    my ($wavFile, $seekSec, $rawPcm, $outHandle) = @_;
+    open(my $fh, '<', $wavFile) or return;
+    binmode($fh);
+
+    my $info = parse_wav_chunks($fh);
+    if (!$info) {
+        seek($fh, 0, 0);
+        my $chunk;
+        while (read($fh, $chunk, 65536)) {
+            print $outHandle $chunk or last;
+        }
+        close($fh);
+        return;
+    }
+
+    my $skipBytes = 0;
+    if ($seekSec > 0) {
+        $skipBytes = int($seekSec * $info->{byteRate});
+        $skipBytes -= ($skipBytes % $info->{blockAlign});
+        $skipBytes = 0 if $skipBytes < 0 || $skipBytes >= $info->{dataSize};
+    }
+    my $newDataSize = $info->{dataSize} - $skipBytes;
+
+    if (!$rawPcm) {
+        my $newChunkSize = 36 + $newDataSize;
+        my $hdr = pack('a4Va4a4V', 'RIFF', $newChunkSize, 'WAVE', 'fmt ', 16)
+                . $info->{fmtChunkData}
+                . pack('a4V', 'data', $newDataSize);
+        print $outHandle $hdr;
+    }
+
+    seek($fh, $info->{dataOffset} + $skipBytes, 0);
+    my $remaining = $newDataSize;
+    my $chunk;
+    while ($remaining > 0) {
+        my $toRead = ($remaining > 65536) ? 65536 : $remaining;
+        my $n = read($fh, $chunk, $toRead);
+        last unless $n;
+        print $outHandle $chunk or last;
+        $remaining -= $n;
+    }
+    close($fh);
+}
