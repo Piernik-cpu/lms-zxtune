@@ -8,6 +8,7 @@ use File::Spec;
 use File::Path qw(make_path);
 use Digest::SHA qw(sha1_hex);
 use URI::Escape qw(uri_escape uri_unescape);
+use Time::HiRes;
 
 use Slim::Utils::Log;
 use Slim::Utils::Prefs;
@@ -28,6 +29,10 @@ sub init {
     );
 }
 
+sub readTags {
+    return {};
+}
+
 # Return 0 so Slim::Player::Song::open uses the local transcoding pipeline (zxtune-play)
 # after getNextTrack has downloaded any remote track to the local cache.
 sub isRemote { 0 }
@@ -36,7 +41,7 @@ sub canDirectStream { 0 }
 
 sub canSeek {
     my ($class, $client, $song) = @_;
-    my $url = $song ? $song->track()->url() : '';
+    my $url = ($song && $song->can('track') && $song->track()) ? $song->track()->url() : '';
     return ($url =~ /^zxtune:\/\/radio\b/i) ? 0 : 1;
 }
 
@@ -73,6 +78,15 @@ sub parseZXTuneUrl {
     }
 
     my %params = ( _action => $action );
+    if ($action eq 'radio') {
+        if ($query =~ /^([^\/,=]+)\/(.*)$/) {
+            $params{source} = uri_unescape($1);
+            $query = $2;
+        } elsif ($query =~ /^([^\/,=]+)$/) {
+            $params{source} = uri_unescape($1);
+            $query = '';
+        }
+    }
     # Only split on delimiters immediately followed by a known parameter key=
     # so unescaped commas/ampersands inside file paths or titles are preserved.
     my $knownKeys = qr/(?:album|artist|duration|ext|file|icon|id|res_album|res_id|resolve|source|subpath|title|type|url)/;
@@ -151,27 +165,54 @@ sub _isHtmlErrorFile {
     return 0;
 }
 
+sub _writeTrackStateFile {
+    my ($urlKey, $state) = @_;
+    my @targets = ('/tmp/zxtune_last_track.conf');
+    if (defined $urlKey && length $urlKey) {
+        my $hash = sha1_hex($urlKey);
+        unshift @targets, "/tmp/zxtune_track_${hash}.conf";
+    }
+    my %payload = %{$state || {}};
+    $payload{ts} ||= time();
+
+    for my $f (@targets) {
+        my $tmp = "$f.tmp.$$";
+        if (open(my $fh, '>', $tmp)) {
+            for my $k (sort keys %payload) {
+                my $v = defined $payload{$k} ? $payload{$k} : '';
+                $v =~ s/[\r\n]+/ /g;
+                print $fh "$k=$v\n";
+            }
+            close($fh);
+            rename($tmp, $f) or unlink($tmp);
+        }
+    }
+}
+
 sub scanUrl {
     my ($class, $url, $args) = @_;
     my $cb     = $args->{cb};
     my $params = $class->parseZXTuneUrl($url);
 
-    if ($params->{_action} eq 'local' && $params->{file} && -f $params->{file}) {
-        my $secs = int($params->{duration} || 0);
-        if (!$secs) {
-            $secs = Plugins::ZXTune::Metadata->probeDuration($params->{file}, $params->{subpath});
-        }
-        if (my $track = Slim::Schema->objectForUrl({ url => $url, create => 1, readTags => 0 })) {
-            $track->title($params->{title}) if $params->{title};
-            $track->secs($secs) if $secs;
-            $track->content_type('zxt');
-            $track->update();
-            $cb->($track) if $cb;
-            return;
-        }
+    my $secs = int($params->{duration} || 0);
+    if ($params->{_action} eq 'local' && $params->{file} && -f $params->{file} && !$secs) {
+        $secs = Plugins::ZXTune::Metadata->probeDuration($params->{file}, $params->{subpath});
     }
 
-    $args->{cb}->($args->{song}->currentTrack()) if $args->{cb} && $args->{song};
+    my $track = ($args->{song} && $args->{song}->can('currentTrack')) ? $args->{song}->currentTrack() : undef;
+    if (!$track) {
+        $track = eval { Slim::Schema->objectForUrl({ url => $url, create => 1, readTags => 0 }) };
+    }
+    if ($track) {
+        eval {
+            $track->title($params->{title}) if $params->{title};
+            $track->secs($secs) if $secs > 0;
+            $track->content_type('zxt');
+            $track->update();
+        };
+    }
+
+    $cb->($track) if $cb;
 }
 
 sub getNextTrack {
@@ -179,6 +220,10 @@ sub getNextTrack {
     my $url    = $song->currentTrack()->url();
     my $params = $class->parseZXTuneUrl($url);
     my $action = $params->{_action} || '';
+
+    if (!-r '/tmp/zxtune_lms.conf') {
+        eval { Plugins::ZXTune::Settings->writeZXTuneConfig(); };
+    }
 
     # 1. Local file or local container subsong
     if ($action eq 'local') {
@@ -194,6 +239,21 @@ sub getNextTrack {
             $secs = Plugins::ZXTune::Metadata->probeDuration($file, $subpath);
         }
         $song->duration($secs) if $secs;
+
+        if (my $track = $song->currentTrack()) {
+            eval {
+                $track->secs($secs) if $secs > 0;
+                $track->content_type('zxt');
+                $track->update();
+            };
+        }
+
+        _writeTrackStateFile($url, {
+            file     => $file,
+            subpath  => $subpath,
+            orig_url => $url,
+            duration => $secs,
+        });
 
         my $gameMeta = Plugins::ZXTune::Metadata->getCachedOrLocalGameMeta($file);
         my $title    = $params->{title}  || $gameMeta->{trackTitle} || $gameMeta->{gameTitle} || 'Unknown Track';
@@ -284,6 +344,22 @@ sub _resolveAndCacheTrack {
     $class->_downloadToCache($song, $origUrl, $params, $successCb, $errorCb);
 }
 
+sub _sniffStandardAudioExt {
+    my ($fp) = @_;
+    return '' unless $fp && -s $fp;
+    if (open(my $fh, '<', $fp)) {
+        binmode($fh);
+        my $head = '';
+        read($fh, $head, 16);
+        close($fh);
+        return 'flac' if $head =~ /^fLaC/;
+        return 'ogg'  if $head =~ /^OggS/;
+        return 'wav'  if $head =~ /^RIFF....WAVE/s;
+        return 'mp3'  if $head =~ /^ID3/ || $head =~ /^\xff[\xe2-\xff]/;
+    }
+    return '';
+}
+
 # Shared helper used by both ProtocolHandler and Catalogs::menuRemoteArchive
 sub downloadUrlToCache {
     my ($class, $rawUrls, $extHint, $cb) = @_;
@@ -297,33 +373,63 @@ sub downloadUrlToCache {
         return $cb->(undef, 'No valid download URL');
     }
 
-    my $ext = $extHint || '';
-    if (!$ext && $urls[0] =~ /\.([a-zA-Z0-9]{2,8})(?:$|\?|#)/) {
-        $ext = lc($1);
-    }
-    $ext = 'dat' if !$ext || $ext =~ /^(php|html|htm|asp)$/i;
+    local $ENV{PATH} = "/opt/mediaserver/Bin/x86_64-linux:/usr/local/bin:/usr/bin:/bin:" . ($ENV{PATH} || '');
+
+    my $extForUrl = sub {
+        my ($u) = @_;
+        if ($u && $u =~ /\.([a-zA-Z0-9]{2,8})(?:$|\?|#)/) {
+            my $e = lc($1);
+            return $e unless $e =~ /^(?:php|html|htm|asp)$/i;
+        }
+        if ($extHint && $extHint !~ /^(?:php|html|htm|asp)$/i) {
+            return lc($extHint);
+        }
+        return 'dat';
+    };
+
+    my $finalizeFile = sub {
+        my ($fp, $curExt) = @_;
+        my $sniffed = _sniffStandardAudioExt($fp);
+        if ($sniffed && $sniffed ne lc($curExt || '')) {
+            my $newFp = $fp;
+            $newFp =~ s/\.[^.]+$/.$sniffed/;
+            if ($newFp ne $fp && rename($fp, $newFp)) {
+                $fp = $newFp;
+            }
+        }
+        pruneCacheIfNeeded();
+        return $cb->($fp, undef);
+    };
 
     my $cacheHash = sha1_hex($urls[0]);
-    my $cacheFile = File::Spec->catfile(getCacheDir(), "$cacheHash.$ext");
+    my $firstExt  = $extForUrl->($urls[0]);
+    my $cacheFile = File::Spec->catfile(getCacheDir(), "$cacheHash.$firstExt");
 
     if (-s $cacheFile && !_isHtmlErrorFile($cacheFile)) {
-        return $cb->($cacheFile, undef);
+        return $finalizeFile->($cacheFile, $firstExt);
     } elsif (-e $cacheFile) {
         unlink($cacheFile);
     }
 
     my $tryCurlFallback = sub {
+        my $browserUa = 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36';
         for my $u (@urls) {
-            my $rc = system('curl', '-f', '-s', '-L', '-k', '--max-time', '60', '-A', 'ZXTune/5112 LMS/1.0', '-o', $cacheFile, $u);
-            if ($rc != 0 || _isHtmlErrorFile($cacheFile)) {
-                unlink($cacheFile) if -e $cacheFile;
-                system('wget', '-q', '--no-check-certificate', '-T', '60', '-U', 'ZXTune/5112 LMS/1.0', '-O', $cacheFile, $u);
+            my $uExt   = $extForUrl->($u);
+            my $target = File::Spec->catfile(getCacheDir(), "$cacheHash.$uExt");
+            if (-s $target && !_isHtmlErrorFile($target)) {
+                return $finalizeFile->($target, $uExt);
             }
-            if (-s $cacheFile && !_isHtmlErrorFile($cacheFile)) {
-                pruneCacheIfNeeded();
-                return $cb->($cacheFile, undef);
+            for my $ua ('ZXTune/5112 LMS/1.0', $browserUa) {
+                my $rc = system('curl', '-f', '-s', '-L', '-k', '--max-time', '60', '-A', $ua, '-o', $target, $u);
+                if ($rc != 0 || _isHtmlErrorFile($target)) {
+                    unlink($target) if -e $target;
+                    system('wget', '-q', '--no-check-certificate', '-T', '60', '-U', $ua, '-O', $target, $u);
+                }
+                if (-s $target && !_isHtmlErrorFile($target)) {
+                    return $finalizeFile->($target, $uExt);
+                }
+                unlink($target) if -e $target;
             }
-            unlink($cacheFile) if -e $cacheFile;
         }
         return $cb->(undef, 'Failed to download module from all mirrors');
     };
@@ -335,6 +441,8 @@ sub downloadUrlToCache {
             return $tryCurlFallback->();
         }
         my $targetUrl = $urls[$idx];
+        my $uExt      = $extForUrl->($targetUrl);
+        my $target    = File::Spec->catfile(getCacheDir(), "$cacheHash.$uExt");
         $log->info("Downloading ZXTune module: $targetUrl");
 
         my $http = Slim::Networking::SimpleAsyncHTTP->new(
@@ -343,12 +451,11 @@ sub downloadUrlToCache {
                 my $code     = $response && $response->can('code') ? ($response->code || 200) : 200;
                 my $content  = $response ? $response->contentRef : undef;
                 if ($code =~ /^2\d\d$/ && $content && length($$content) > 16 && $$content !~ /^\s*<(?:!DOCTYPE\s+html|html|head|body)\b/i) {
-                    if (open(my $fh, '>', $cacheFile)) {
+                    if (open(my $fh, '>', $target)) {
                         binmode($fh);
                         print $fh $$content;
                         close($fh);
-                        pruneCacheIfNeeded();
-                        return $cb->($cacheFile, undef);
+                        return $finalizeFile->($target, $uExt);
                     }
                 }
                 $tryDownload->($idx + 1);
@@ -411,6 +518,14 @@ sub _finalizeCachedTrack {
 
     $song->duration($secs) if $secs;
 
+    if (my $track = $song->currentTrack()) {
+        eval {
+            $track->secs($secs) if $secs > 0;
+            $track->content_type('zxt');
+            $track->update();
+        };
+    }
+
     $META_CACHE{$origUrl} = {
         title    => $title,
         artist   => $artist,
@@ -428,6 +543,19 @@ sub _finalizeCachedTrack {
         album    => $album,
         duration => $secs,
         icon     => $params->{icon} || '',
+    });
+
+    _writeTrackStateFile($origUrl, {
+        file     => $cacheFile,
+        subpath  => $subpath,
+        orig_url => $origUrl,
+        duration => $secs,
+    });
+    _writeTrackStateFile($localStreamUrl, {
+        file     => $cacheFile,
+        subpath  => $subpath,
+        orig_url => $origUrl,
+        duration => $secs,
     });
 
     $META_CACHE{$localStreamUrl} = $META_CACHE{$origUrl};
